@@ -1,39 +1,91 @@
-# Mind to Machine – Agentic Hackathon Planner (TekKnights)
+# OpsPlanner AI — Single-Pass Bilingual Event & Budget Operations Engine
 
-Reads a pack of messages (English / Roman Urdu, any format) and produces a valid plan for a 4-hour physical hackathon:
-venue, schedule, food, judging, budget. **One model call reads the language; everything else is plain code.**
+> Operational planning engine that ingests unstructured English and Roman Urdu coordination streams (`TXT`, `CSV`, `DOCX`, `PDF`) in **one LLM pass** and computes a validated venue, schedule, catering, staffing, and budget plan in **deterministic Python** with incremental `.state/` delta caching, transactional rollback on invalid updates, and full API token audit traces.
 
-## Run (CLI — judging command)
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Pack(["Multi-Format Message Stream<br/>TXT · CSV · DOCX · PDF"]) --> Hash["store.new_text()<br/>Line Hash Delta Filter"]
+    Hash --> LLM["reader.py (1 LLM Call)<br/>Roman Urdu + English Fact Extractor"]
+    LLM --> Store[("store.py<br/>Sender-Authority & Latest-Date Store")]
+    Store --> Planner["planner.py<br/>Dependency-Graph Deterministic Solver"]
+    Planner --> Validator{"validator.py<br/>6 Invariant Checks + Rollback"}
+    Validator -->|PASS| Report(["out/plan.json · trace.txt<br/>Interactive report.html"])
+    Validator -->|FAIL| Reject(["Transactional Rollback<br/>Previous Valid Plan Restored"])
 ```
-python main.py <path-to-messages-file>
+
+---
+
+## Key Engineering Highlights
+
+- **Strict Separation of Language vs. Arithmetic:** Exactly **one temperature-0 LLM call** (`reader.py`) extracts structured fact tuples (`kind, key, value, unit, scope, authority`) and constraint rules (`{area, field, op, value}`) from noisy English and Roman Urdu threads. All scheduling, capacity buffering, catering headcount reconciliation, and tax/reserve arithmetic run in deterministic Python (`planner.py`).
+- **Incremental Content-Hash State & Partial Recomputation:** `store.py` tracks seen lines in `.state/state.json`, enforces sender-role authority (e.g., a caterer can update per-box meal pricing but cannot mutate total organizational budget or headcount), resolves conflicting updates via latest-timestamp precedence, and triggers `planner.py`'s `DEPS` graph so only affected domains recompute.
+- **Transactional Validation & Rollback (`validator.py`):** Every update is applied against a state snapshot and checked across six independent invariants (headcount reconciliation, budget ceiling, venue capacity/hours, schedule window constraints, staffing ratios, and custom message rules). Updates that violate an invariant are rejected automatically without corrupting the active plan.
+- **Provider-Agnostic & Audited (`llm.py`, `report.py`):** Supports OpenAI-compatible endpoints (Groq, OpenRouter, OpenAI), Anthropic, and local Ollama (`http://localhost:11434`), recording exact prompt/completion token counts from API responses into `out/trace.txt` and `out/report.html`.
+
+---
+
+## Project Structure
+
+```text
+MTM-TekKnights-AgenticPlanner/
+├── main.py             # Single CLI orchestrator (initial ingestion + incremental delta updates)
+├── llm.py              # Provider abstraction (OpenAI-compatible / Groq / Anthropic / Ollama)
+├── reader.py           # Temperature-0 JSON fact & constraint extractor (English + Roman Urdu)
+├── store.py            # Line-hash delta filter, sender-role authority & fact store (.state/)
+├── planner.py          # Dependency-graph deterministic solver (venue, schedule, food, staffing, budget)
+├── validator.py        # Six invariant checks + dynamic message-rule verifier + rollback guard
+├── report.py           # Audit trace generator & local HTTP dashboard server (localhost:8000)
+├── data/               # Sample multi-message coordination streams
+├── tests/fixtures/     # Incremental update & invalid-update rejection scenarios
+├── Dockerfile          # Production container image
+└── render.yaml         # Cloud deployment blueprint
 ```
-- First run (empty `.state/`): the whole pack is read in **1 model call**, then the plan is built and validated.
-- Later runs with the **same command** on a file holding new message(s) (or the old file with messages appended):
-  only unseen lines (content hash) are read, **1 model call**, and only affected areas are recomputed.
-- Start from scratch: delete `.state/` (`Remove-Item -Recurse .state`).
 
-Outputs: stdout (messages, plan, six checks, numbered model trace, decision log, TOTAL tokens),
-`out/plan.json`, `out/trace.txt`, `out/report.html` (open in any browser; tabs Plan / Trace / Messages).
+---
 
-## Environment (`.env` in repo root, gitignored — see `.env.example`)
-| var | default | meaning |
+## Environment Configuration (`.env`)
+
+Copy `.env.example` to `.env`:
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API: Groq, OpenRouter…), `anthropic`, or `ollama` (local) |
-| `LLM_MODEL` | `openai/gpt-oss-20b` | small open-weight 20B model on Groq |
-| `LLM_REASONING_EFFORT` | `low` | optional (`low` keeps token usage minimal on reasoning models) |
-| `LLM_BASE_URL` | Groq / Anthropic / `http://localhost:11434` | override endpoint |
-| `LLM_API_KEY` | – | key (falls back to `GROQ_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) |
+| `LLM_PROVIDER` | `openai` | `openai` (OpenAI / Groq / OpenRouter), `anthropic`, or `ollama` |
+| `LLM_MODEL` | `openai/gpt-oss-20b` | Model identifier for structured fact extraction |
+| `LLM_REASONING_EFFORT` | `low` | Keeps token latency minimal on reasoning-capable models |
+| `LLM_BASE_URL` | Provider default | Custom base URL (e.g. `http://localhost:11434` for local Ollama) |
+| `LLM_API_KEY` | — | API credential (also falls back to `GROQ_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) |
 
-## Docker & Render Deployment
-Includes `Dockerfile`, `render.yaml`, `docker-compose.yml`, and `.dockerignore` (same layout as CityLab):
-- Local web server: `python report.py` (or `docker compose up --build`) → serves `out/report.html` on `http://localhost:8000` with `/api/health`, `/api/plan`, `/api/trace`, and live message submission.
-- Render: connect the GitHub repo as a Blueprint or Docker Web Service; set `LLM_API_KEY` (or `GROQ_API_KEY`) in Render Environment.
+---
 
-## Tests
+## Quickstart
+
+```bash
+git clone https://github.com/Ahad-Khan25/MTM-TekKnights-AgenticPlanner.git
+cd MTM-TekKnights-AgenticPlanner
+pip install -r requirements.txt
+cp .env.example .env
+
+# 1. Initial full-stream ingestion & deterministic plan synthesis
+python main.py data/sample_pack.txt
+
+# 2. Incremental budget delta update (recomputes only affected [budget] subgraph)
+python main.py tests/fixtures/practice_change.txt
+
+# 3. Invalid constraint test (automatically rejected & rolled back by validator.py)
+python main.py tests/fixtures/practice_wrong.txt
+
+# 4. Serve interactive Plan / Token Trace / Messages web dashboard on http://localhost:8000
+python report.py
 ```
-python main.py data/sample_pack.txt               # 50 teams, 17 judges, 177 fed, Hall A, Rs 547,400 / 650,000
-python main.py tests/fixtures/practice_change.txt # printing 15,000 -> Rs 552,400, only [budget] recomputed, 1 call
-python main.py tests/fixtures/practice_wrong.txt  # REJECTED: boxes 100 < 177 people, plan unchanged
-```
-Generalisation packs (clear `.state/` first): `tests/fixtures/pack_a.txt`, `tests/fixtures/pack_b.txt`.
-See [ARCHITECTURE.md](ARCHITECTURE.md) for what each part does and why.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for component-level design decisions and failure-mode analysis.
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).
